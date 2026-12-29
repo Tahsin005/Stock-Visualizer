@@ -1,602 +1,500 @@
-import React, { useState, useEffect } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import axios from 'axios';
-import { LineChart, Line, BarChart, Bar, XAxis, YAxis, Tooltip, Legend, ResponsiveContainer, ComposedChart, CartesianGrid, AreaChart, Area } from "recharts";
+import { AnimatePresence, motion as Motion } from 'framer-motion';
+import TradeCharts from './components/TradeCharts';
+import TradeModal from './components/TradeModal';
+import TradeTable from './components/TradeTable';
+import { formatFullDate, formatPrice, formatVolume, toNumber } from './utils/format';
 
-export default function TradeTable() {
-  const [trades, setTrades] = useState([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [isChartLoading, setIsChartLoading] = useState(true);
-  const [visibleCount, setVisibleCount] = useState(10);
-  const [allTrades, setAllTrades] = useState([]);
-  const [editTrade, setEditTrade] = useState(null); // For editing
-  const [selectedTrade, setSelectedTrade] = useState("");
-  const [timeRange, setTimeRange] = useState("all");
-  const [isAddingTrade, setIsAddingTrade] = useState(false);
-  const [isEditingTrade, setIsEditingTrade] = useState(false);
+const API_URL = import.meta.env.VITE_API_URL.replace(/\/?$/, '/');
+const PAGE_SIZE = 20;
+
+const TIME_RANGES = [
+  { id: 'month', label: '1M' },
+  { id: 'quarter', label: '3M' },
+  { id: 'year', label: '1Y' },
+  { id: 'all', label: 'All' },
+];
+
+function normalizeSeries(items) {
+  return [...items]
+    .sort((a, b) => new Date(a.date) - new Date(b.date))
+    .map((t) => ({
+      ...t,
+      open: toNumber(t.open),
+      close: toNumber(t.close),
+      high: toNumber(t.high),
+      low: toNumber(t.low),
+      volume: toNumber(t.volume),
+    }));
+}
+
+export default function App() {
+  const [tradeCodes, setTradeCodes] = useState([]);
+  const [selectedTrade, setSelectedTrade] = useState('');
+  const [timeRange, setTimeRange] = useState('all');
+  const [tableScope, setTableScope] = useState('selected');
+
+  const [selectedSeries, setSelectedSeries] = useState([]);
+  const [isSeriesLoading, setIsSeriesLoading] = useState(true);
+
+  const [tableTrades, setTableTrades] = useState([]);
+  const [totalCount, setTotalCount] = useState(0);
+  const [nextPageUrl, setNextPageUrl] = useState(null);
+  const [isTableLoading, setIsTableLoading] = useState(true);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+
+  const [isInitializing, setIsInitializing] = useState(true);
+  const [fetchError, setFetchError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [newTrade, setNewTrade] = useState({
-    date: new Date().toISOString().split('T')[0],
-    trade_code: "",
-    high: 0,
-    low: 0,
-    open: 0,
-    close: 0,
-    volume: "0"
-  });
 
-  useEffect(() => {
-    fetchTrades();
+  const [modalState, setModalState] = useState({ isOpen: false, mode: 'add', trade: null });
+  const [toast, setToast] = useState(null);
+
+  const showToast = (message, tone = 'success') => {
+    setToast({ message, tone });
+    window.setTimeout(() => {
+      setToast((current) => (current?.message === message ? null : current));
+    }, 3200);
+  };
+
+  const fetchTickers = useCallback(async () => {
+    setIsInitializing(true);
+    setFetchError('');
+    try {
+      const response = await axios.get(`${API_URL}tickers/`);
+      const codes = Array.isArray(response.data) ? response.data : [];
+      setTradeCodes(codes);
+      if (codes.length > 0) {
+        setSelectedTrade((prev) => (prev && codes.includes(prev) ? prev : codes[0]));
+      } else {
+        setIsSeriesLoading(false);
+        setIsTableLoading(false);
+      }
+    } catch (error) {
+      setFetchError(error?.message || 'Unable to load tickers from the API.');
+      setIsSeriesLoading(false);
+      setIsTableLoading(false);
+    } finally {
+      setIsInitializing(false);
+    }
+  }, []);
+
+  const fetchSeries = useCallback(async (ticker) => {
+    if (!ticker) return;
+    setIsSeriesLoading(true);
+    try {
+      const response = await axios.get(`${API_URL}series/`, {
+        params: { trade_code: ticker },
+      });
+      setSelectedSeries(normalizeSeries(Array.isArray(response.data) ? response.data : []));
+    } catch (error) {
+      setFetchError(error?.message || `Unable to load chart data for ${ticker}.`);
+    } finally {
+      setIsSeriesLoading(false);
+    }
+  }, []);
+
+  const fetchTradesPage = useCallback(async ({ scope, ticker }) => {
+    setIsTableLoading(true);
+    setFetchError('');
+    try {
+      const params = { page: 1, page_size: PAGE_SIZE };
+      if (scope === 'selected' && ticker) {
+        params.trade_code = ticker;
+      }
+      const response = await axios.get(API_URL, { params });
+      const data = response.data;
+      if (data && Array.isArray(data.results)) {
+        setTableTrades(data.results);
+        setTotalCount(data.count ?? data.results.length);
+        setNextPageUrl(data.next ?? null);
+      } else {
+        const list = Array.isArray(data) ? data : [];
+        setTableTrades(list);
+        setTotalCount(list.length);
+        setNextPageUrl(null);
+      }
+    } catch (error) {
+      setFetchError(error?.message || 'Unable to load trades from the API.');
+    } finally {
+      setIsTableLoading(false);
+    }
   }, []);
 
   useEffect(() => {
+    fetchTickers();
+  }, [fetchTickers]);
+
+  useEffect(() => {
     if (selectedTrade) {
-      setIsChartLoading(true);
-      const timer = setTimeout(() => {
-        setIsChartLoading(false);
-      }, 800);
-      return () => clearTimeout(timer);
+      fetchSeries(selectedTrade);
     }
-  }, [selectedTrade, timeRange]);
+  }, [selectedTrade, fetchSeries]);
 
-  const fetchTrades = async () => {
-    setIsLoading(true);
-    setIsChartLoading(true);
+  useEffect(() => {
+    if (isInitializing) return;
+    if (tableScope === 'selected' && !selectedTrade) return;
+    fetchTradesPage({ scope: tableScope, ticker: selectedTrade });
+  }, [isInitializing, tableScope, selectedTrade, fetchTradesPage]);
+
+  const handleLoadMore = async () => {
+    if (!nextPageUrl || isLoadingMore) return;
+    setIsLoadingMore(true);
     try {
-      const response = await axios.get('https://stock-visualizer-api-jybm.onrender.com/api/stocks/');
-      setTrades(response.data);
-      setAllTrades(response.data);
-      if (response.data) console.log(response.data);
-      if (response.data.length > 0) setSelectedTrade(response.data[0].trade_code);
-    } catch (error) {
-      console.error('Error fetching trades', error);
-    } finally {
-      setIsLoading(false);
-      setTimeout(() => setIsChartLoading(false), 500);
-    }
-  };
-
-  const handleLoadMore = () => {
-    setVisibleCount((prevCount) => prevCount + 30);
-  };
-
-  const handleDelete = async (id) => {
-    setIsSubmitting(true);
-    try {
-      await axios.delete(`https://stock-visualizer-api-jybm.onrender.com/api/stocks/${id}/`);
-      const updatedTrades = allTrades.filter((trade) => trade.id !== id);
-      setAllTrades(updatedTrades);
-      setTrades(updatedTrades.slice(0, visibleCount));
-    } catch (error) {
-      console.error('Error deleting trade', error);
-      alert(`Error deleting trade: ${error.message}`);
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
-
-  const handleEditTrade = (trade) => {
-    setEditTrade({ ...trade });
-    setIsEditingTrade(true);
-  };
-
-  const handleUpdateTrade = async () => {
-    setIsSubmitting(true);
-    try {
-      await axios.put(`https://stock-visualizer-api-jybm.onrender.com/api/stocks/${editTrade.id}/`, editTrade);
-
-      const updatedAllTrades = allTrades.map((trade) =>
-        trade.id === editTrade.id ? editTrade : trade
-      );
-
-      setAllTrades(updatedAllTrades);
-      setTrades(updatedAllTrades.slice(0, visibleCount));
-      setEditTrade(null);
-      setIsEditingTrade(false);
-    } catch (error) {
-      console.error('Error updating trade', error);
-      alert(`Error updating trade: ${error.message}`);
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
-
-  const handleInputChange = (e) => {
-    const { name, value } = e.target;
-
-    if (isEditingTrade) {
-      setEditTrade({ ...editTrade, [name]: value });
-    } else if (isAddingTrade) {
-      setNewTrade({ ...newTrade, [name]: value });
-    }
-  };
-
-  const handleAddTrade = async () => {
-    if (!newTrade.trade_code || !newTrade.date) {
-      alert("Trade code and date are required!");
-      return;
-    }
-
-    setIsSubmitting(true);
-
-    const tradeToAdd = {
-      ...newTrade,
-      high: parseFloat(newTrade.high),
-      low: parseFloat(newTrade.low),
-      open: parseFloat(newTrade.open),
-      close: parseFloat(newTrade.close),
-      volume: newTrade.volume
-    };
-
-    try {
-      const response = await axios.post('https://stock-visualizer-api-jybm.onrender.com/api/stocks/', tradeToAdd);
-
-      const addedTrade = response.data;
-      const updatedTrades = [addedTrade, ...allTrades];
-      setAllTrades(updatedTrades);
-      setTrades(updatedTrades.slice(0, visibleCount));
-
-      if (!selectedTrade) {
-        setSelectedTrade(addedTrade.trade_code);
+      const response = await axios.get(nextPageUrl);
+      const data = response.data;
+      if (data && Array.isArray(data.results)) {
+        setTableTrades((prev) => {
+          const seen = new Set(prev.map((item) => item.id));
+          const uniqueNew = data.results.filter((item) => !seen.has(item.id));
+          return [...prev, ...uniqueNew];
+        });
+        setTotalCount(data.count ?? totalCount);
+        setNextPageUrl(data.next ?? null);
       }
-
-      setNewTrade({
-        date: new Date().toISOString().split('T')[0],
-        trade_code: "",
-        high: 0,
-        low: 0,
-        open: 0,
-        close: 0,
-        volume: "0",
-      });
-
-      setIsAddingTrade(false);
     } catch (error) {
-      console.error('Error adding trade:', error);
-      alert(`An error occurred while adding the trade: ${error.message}`);
+      showToast(error?.message || 'Failed to load more trades.', 'error');
+    } finally {
+      setIsLoadingMore(false);
+    }
+  };
+
+  const filteredChartData = useMemo(() => {
+    if (timeRange === 'all' || selectedSeries.length === 0) return selectedSeries;
+
+    const latestDateStr = selectedSeries[selectedSeries.length - 1].date;
+    const cutoff = new Date(`${latestDateStr}T00:00:00`);
+
+    if (timeRange === 'month') cutoff.setMonth(cutoff.getMonth() - 1);
+    else if (timeRange === 'quarter') cutoff.setMonth(cutoff.getMonth() - 3);
+    else if (timeRange === 'year') cutoff.setFullYear(cutoff.getFullYear() - 1);
+
+    return selectedSeries.filter((item) => new Date(`${item.date}T00:00:00`) >= cutoff);
+  }, [selectedSeries, timeRange]);
+
+  const metrics = useMemo(() => {
+    if (filteredChartData.length === 0) return null;
+    const latest = filteredChartData[filteredChartData.length - 1];
+    const previous =
+      filteredChartData.length > 1 ? filteredChartData[filteredChartData.length - 2] : null;
+    const refPrice = previous ? previous.close : latest.open;
+    const delta = latest.close - refPrice;
+    const deltaPct = refPrice ? (delta / refPrice) * 100 : 0;
+
+    let rangeHigh = -Infinity;
+    let rangeLow = Infinity;
+    for (const item of filteredChartData) {
+      if (item.high > rangeHigh) rangeHigh = item.high;
+      if (item.low < rangeLow) rangeLow = item.low;
+    }
+
+    return {
+      latestClose: latest.close,
+      latestDate: latest.date,
+      latestVolume: latest.volume,
+      delta,
+      deltaPct,
+      rangeHigh,
+      rangeLow,
+    };
+  }, [filteredChartData]);
+
+  const handleOpenAdd = () => {
+    setModalState({ isOpen: true, mode: 'add', trade: null });
+  };
+
+  const handleOpenEdit = (trade) => {
+    setModalState({ isOpen: true, mode: 'edit', trade });
+  };
+
+  const handleCloseModal = () => {
+    setModalState((prev) => ({ ...prev, isOpen: false }));
+  };
+
+  const handleSaveTrade = async (payload) => {
+    setIsSubmitting(true);
+    try {
+      if (modalState.mode === 'edit') {
+        const response = await axios.put(`${API_URL}${payload.id}/`, payload);
+        const saved = response.data || payload;
+        setTableTrades((prev) => prev.map((t) => (t.id === payload.id ? saved : t)));
+        if (saved.trade_code === selectedTrade || modalState.trade?.trade_code === selectedTrade) {
+          fetchSeries(selectedTrade);
+        }
+        if (!tradeCodes.includes(saved.trade_code)) {
+          setTradeCodes((prev) => [...prev, saved.trade_code].sort());
+        }
+        showToast(`Updated ${saved.trade_code} (${saved.date}).`);
+      } else {
+        const response = await axios.post(API_URL, payload);
+        const added = response.data;
+        if (!tradeCodes.includes(added.trade_code)) {
+          setTradeCodes((prev) => [...prev, added.trade_code].sort());
+        }
+        if (added.trade_code === selectedTrade) {
+          fetchSeries(selectedTrade);
+          fetchTradesPage({ scope: tableScope, ticker: selectedTrade });
+        } else {
+          setSelectedTrade(added.trade_code);
+        }
+        showToast(`Added ${added.trade_code} (${added.date}).`);
+      }
+      handleCloseModal();
+    } catch (error) {
+      showToast(error?.message || 'Failed to save trade.', 'error');
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const LoadingSpinner = () => (
-    <div className="flex items-center justify-center">
-      <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-blue-500 mr-2"></div>
-      <span className="text-sm text-gray-600">Processing...</span>
-    </div>
-  );
-
-  const ChartLoadingSkeleton = ({ height = 300 }) => (
-    <div className="w-full" style={{ height: `${height}px` }}>
-      <div className="h-full w-full bg-gray-100 animate-pulse rounded flex items-center justify-center">
-        <div className="flex flex-col items-center justify-center">
-          <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-blue-500 mb-4"></div>
-          <span className="text-gray-500">Loading chart data...</span>
-        </div>
-      </div>
-    </div>
-  );
-
-  const chartData = allTrades
-    .filter((trade) => trade.trade_code === selectedTrade)
-    .sort((a, b) => new Date(a.date) - new Date(b.date))
-    .map(trade => ({
-      ...trade
-    }));
-
-  const filteredChartData = (() => {
-    if (timeRange === "all") return chartData;
-
-    const now = new Date();
-    const cutoffDate = new Date();
-
-    if (timeRange === "month") {
-      cutoffDate.setMonth(now.getMonth() - 1);
-    } else if (timeRange === "quarter") {
-      cutoffDate.setMonth(now.getMonth() - 3);
-    } else if (timeRange === "year") {
-      cutoffDate.setFullYear(now.getFullYear() - 1);
+  const handleDeleteTrade = async (id) => {
+    setIsSubmitting(true);
+    try {
+      const removed = tableTrades.find((t) => t.id === id);
+      await axios.delete(`${API_URL}${id}/`);
+      setTableTrades((prev) => prev.filter((t) => t.id !== id));
+      setTotalCount((prev) => Math.max(0, prev - 1));
+      if (!removed || removed.trade_code === selectedTrade) {
+        fetchSeries(selectedTrade);
+      }
+      showToast('Trade deleted.');
+    } catch (error) {
+      showToast(error?.message || 'Failed to delete trade.', 'error');
+    } finally {
+      setIsSubmitting(false);
     }
+  };
 
-    return chartData.filter(item => new Date(item.date) >= cutoffDate);
-  })();
+  const handleRetry = () => {
+    if (tradeCodes.length === 0) {
+      fetchTickers();
+    } else {
+      fetchSeries(selectedTrade);
+      fetchTradesPage({ scope: tableScope, ticker: selectedTrade });
+    }
+  };
 
   return (
-    <div className='max-w-4xl mx-auto bg-white shadow-md rounded-lg'>
-      <h1 className="text-2xl font-bold mb-4 px-6 py-4 ">Trade Data</h1>
-      <div className="flex flex-wrap justify-between items-center px-6 py-4 mb-6">
-        <div className="mb-4 mr-4">
-          <label className="mr-2 font-semibold">Select Trade:</label>
-          <select
-            value={selectedTrade}
-            onChange={(e) => {
-              setSelectedTrade(e.target.value);
-              setIsChartLoading(true);
-            }}
-            className="px-4 py-2 border rounded shadow"
-            disabled={isLoading}
-          >
-            {Array.from(new Set(allTrades.map((trade) => trade.trade_code))).map((code) => (
-              <option key={code} value={code}>
-                {code}
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
+    <div className="min-h-screen bg-canvas">
+      <header className="border-b border-slate-200 bg-white">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-4 py-4 sm:px-6 lg:px-8">
+          <div className="flex items-center gap-3">
+            <div>
+              <h1 className="text-lg font-semibold tracking-tight text-slate-900">
+                Stock Visualizer
+              </h1>
+              <p className="text-xs text-slate-500 tabular-nums">
+                {isInitializing
+                  ? 'Loading tickers...'
+                  : `${tradeCodes.length.toLocaleString()} tickers available`}
+              </p>
+            </div>
+          </div>
 
-      <div className="mb-8 px-6 py-4">
-        <h2 className="text-xl font-semibold mb-2">Price & Volume</h2>
-        {isChartLoading ? (
-          <ChartLoadingSkeleton />
-        ) : (
-          <ResponsiveContainer width="100%" height={300}>
-            <ComposedChart data={filteredChartData}>
-              <CartesianGrid strokeDasharray="3 3" />
-              <XAxis dataKey="date" />
-              <YAxis
-                yAxisId="left"
-                label={{ value: "Close Price", angle: -90, position: "insideLeft", fill: "black" }}
-              />
-              <YAxis
-                yAxisId="right"
-                orientation="right"
-                label={{ value: "Volume", angle: -90, position: "insideRight", fill: "black" }}
-              />
-              <Tooltip />
-              <Legend />
-              <Line yAxisId="left" type="monotone" dataKey="close" stroke="#8884d8" />
-              <Bar yAxisId="right" dataKey="volume" fill="#82ca9d" />
-            </ComposedChart>
-          </ResponsiveContainer>
-        )}
-      </div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="flex items-center gap-2">
+              <label htmlFor="ticker-select" className="sr-only">
+                Select ticker
+              </label>
+              <select
+                id="ticker-select"
+                value={selectedTrade}
+                onChange={(e) => setSelectedTrade(e.target.value)}
+                disabled={isInitializing || tradeCodes.length === 0}
+                className="h-10 min-w-[160px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-medium text-slate-900 focus:border-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/10 disabled:bg-slate-50 disabled:text-slate-400"
+              >
+                {tradeCodes.length === 0 ? (
+                  <option value="">No tickers</option>
+                ) : (
+                  tradeCodes.map((code) => (
+                    <option key={code} value={code}>
+                      {code}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
 
-      <div className="mb-8 px-6 py-4">
-        <h2 className="text-xl font-semibold mb-2">Price Movement Range</h2>
-        {isChartLoading ? (
-          <ChartLoadingSkeleton />
-        ) : (
-          <ResponsiveContainer width="100%" height={300}>
-            <AreaChart data={filteredChartData}>
-              <CartesianGrid strokeDasharray="3 3" />
-              <XAxis dataKey="date" />
-              <YAxis />
-              <Tooltip />
-              <Legend />
-              <Area type="monotone" dataKey="high" stroke="#ff7300" fill="#ff7300" fillOpacity={0.1} />
-              <Area type="monotone" dataKey="close" stroke="#387908" fill="#387908" fillOpacity={0.2} />
-              <Area type="monotone" dataKey="low" stroke="#8884d8" fill="#8884d8" fillOpacity={0.1} />
-            </AreaChart>
-          </ResponsiveContainer>
-        )}
-      </div>
+            <div className="inline-flex h-10 items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs font-medium">
+              {TIME_RANGES.map((range) => (
+                <button
+                  key={range.id}
+                  type="button"
+                  onClick={() => setTimeRange(range.id)}
+                  className={`h-full rounded-md px-3 transition-colors ${
+                    timeRange === range.id
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {range.label}
+                </button>
+              ))}
+            </div>
 
-      <div className="px-6 py-4 border-t border-gray-100 flex justify-between">
-        <button
-          onClick={() => setIsAddingTrade(true)}
-          className="mb-4 px-4 py-2 bg-green-500 text-white rounded shadow hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed"
-          disabled={isLoading || isSubmitting}
-        >
-          Add New Trade
-        </button>
-      </div>
-
-      <div className="overflow-x-auto">
-        <table className="w-full">
-          <thead>
-            <tr className="bg-gray-50 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-              <th className="px-6 py-3">Date</th>
-              <th className="px-6 py-3">Trade Code</th>
-              <th className="px-6 py-3">High</th>
-              <th className="px-6 py-3">Low</th>
-              <th className="px-6 py-3">Open</th>
-              <th className="px-6 py-3">Close</th>
-              <th className="px-6 py-3">Volume</th>
-              <th className="px-6 py-3">Actions</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-gray-100">
-            {isLoading ? (
-              <tr>
-                <td colSpan="8" className="px-6 py-10 text-center">
-                  <div className="flex justify-center">
-                    <div className="animate-spin rounded-full h-6 w-6 border-b-2 border-blue-500"></div>
-                  </div>
-                  <p className="mt-2 text-sm text-gray-500">Loading trades...</p>
-                </td>
-              </tr>
-            ) : trades.length > 0 ? (
-              trades.slice(0, visibleCount).map((trade) => (
-                <tr key={trade.id} className="hover:bg-gray-50">
-                  <td className="px-6 py-4 text-sm text-gray-700">{trade.date}</td>
-                  <td className="px-6 py-4 text-sm font-medium text-gray-900">{trade.trade_code}</td>
-                  <td className="px-6 py-4 text-sm text-gray-700">{trade.high}</td>
-                  <td className="px-6 py-4 text-sm text-gray-700">{trade.low}</td>
-                  <td className="px-6 py-4 text-sm text-gray-700">{trade.open}</td>
-                  <td className="px-6 py-4 text-sm font-medium">
-                    <span className={`${trade.close > trade.open ? 'text-green-600' : 'text-red-600'}`}>
-                      {trade.close}
-                    </span>
-                  </td>
-                  <td className="px-6 py-4 text-sm text-gray-700">{trade.volume}</td>
-                  <td className="px-6 py-4 text-sm font-medium">
-                    <div className="flex space-x-2">
-                      <button
-                        className="bg-blue-500 text-white rounded shadow hover:bg-blue-700 transition-colors py-1 px-2 disabled:opacity-50 disabled:cursor-not-allowed"
-                        onClick={() => handleEditTrade(trade)}
-                        disabled={isSubmitting}
-                      >
-                        Edit
-                      </button>
-                      <button
-                        className="bg-red-500 text-white rounded shadow hover:bg-red-700 transition-colors py-1 px-2 disabled:opacity-50 disabled:cursor-not-allowed"
-                        onClick={() => handleDelete(trade.id)}
-                        disabled={isSubmitting}
-                      >
-                        Delete
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))
-            ) : (
-              <tr>
-                <td colSpan="8" className="px-6 py-10 text-center text-sm text-gray-500">
-                  No trades available.
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-
-        {visibleCount < allTrades.length && (
-          <div className="px-6 py-4 border-t border-gray-100">
             <button
-              onClick={handleLoadMore}
-              className="w-full py-2 bg-green-500 text-white rounded shadow hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed"
-              disabled={isLoading || isSubmitting}
+              type="button"
+              onClick={handleOpenAdd}
+              disabled={isInitializing || isSubmitting}
+              className="inline-flex h-10 items-center rounded-lg bg-slate-900 px-4 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50 transition-colors"
             >
-              Load More ({allTrades.length - visibleCount} remaining)
+              Add trade
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-7xl space-y-5 px-4 py-6 sm:px-6 lg:px-8">
+        {fetchError && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
+            <span>{fetchError}</span>
+            <button
+              type="button"
+              onClick={handleRetry}
+              className="rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100/60"
+            >
+              Retry
             </button>
           </div>
         )}
 
-        {isAddingTrade && (
-          <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center p-4 z-50">
-            <div className="bg-white rounded-lg shadow-xl p-6 w-full max-w-md">
-              <h2 className="text-xl font-bold mb-4">Add New Trade</h2>
-
-              <div className="space-y-4">
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Trade Code</label>
-                  <input
-                    type="text"
-                    name="trade_code"
-                    value={newTrade.trade_code}
-                    onChange={handleInputChange}
-                    className="w-full px-3 py-2 border border-gray-300 rounded-md"
-                    required
-                    disabled={isSubmitting}
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Date</label>
-                  <input
-                    type="date"
-                    name="date"
-                    value={newTrade.date}
-                    onChange={handleInputChange}
-                    className="w-full px-3 py-2 border border-gray-300 rounded-md"
-                    required
-                    disabled={isSubmitting}
-                  />
-                </div>
-
-                <div className="grid grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-1">Open</label>
-                    <input
-                      type="number"
-                      name="open"
-                      value={newTrade.open}
-                      onChange={handleInputChange}
-                      className="w-full px-3 py-2 border border-gray-300 rounded-md"
-                      step="0.01"
-                      disabled={isSubmitting}
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-1">Close</label>
-                    <input
-                      type="number"
-                      name="close"
-                      value={newTrade.close}
-                      onChange={handleInputChange}
-                      className="w-full px-3 py-2 border border-gray-300 rounded-md"
-                      step="0.01"
-                      disabled={isSubmitting}
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-1">High</label>
-                    <input
-                      type="number"
-                      name="high"
-                      value={newTrade.high}
-                      onChange={handleInputChange}
-                      className="w-full px-3 py-2 border border-gray-300 rounded-md"
-                      step="0.01"
-                      disabled={isSubmitting}
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-1">Low</label>
-                    <input
-                      type="number"
-                      name="low"
-                      value={newTrade.low}
-                      onChange={handleInputChange}
-                      className="w-full px-3 py-2 border border-gray-300 rounded-md"
-                      step="0.01"
-                      disabled={isSubmitting}
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Volume</label>
-                  <input
-                    type="text"
-                    name="volume"
-                    value={newTrade.volume}
-                    onChange={handleInputChange}
-                    className="w-full px-3 py-2 border border-gray-300 rounded-md"
-                    placeholder="e.g. 1,292,933"
-                    disabled={isSubmitting}
-                  />
-                </div>
-              </div>
-
-              <div className="mt-6 flex justify-end space-x-3">
-                <button
-                  onClick={() => setIsAddingTrade(false)}
-                  className="px-4 py-2 text-gray-700 border border-gray-300 rounded-md hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed"
-                  disabled={isSubmitting}
-                >
-                  Cancel
-                </button>
-
-                <button
-                  onClick={handleAddTrade}
-                  className="px-4 py-2 bg-green-500 text-white rounded-md hover:bg-green-600 disabled:opacity-50 disabled:cursor-not-allowed"
-                  disabled={isSubmitting}
-                >
-                  {isSubmitting ? <LoadingSpinner /> : 'Add Trade'}
-                </button>
-              </div>
-            </div>
+        <Motion.section
+          initial={{ opacity: 0, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+          className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5"
+        >
+          <div className="rounded-xl border border-slate-200 bg-white p-4">
+            <p className="text-xs font-medium text-slate-500">Latest close</p>
+            <p className="mt-1 text-xl font-semibold tracking-tight text-slate-900 tabular-nums">
+              {metrics ? formatPrice(metrics.latestClose) : '—'}
+            </p>
+            <p className="mt-0.5 text-xs text-slate-400">
+              {metrics ? formatFullDate(metrics.latestDate) : 'No date'}
+            </p>
           </div>
-        )}
 
-        {/* Edit Trade Modal */}
-        {isEditingTrade && (
-          <div className="fixed inset-0 bg-gray-500 bg-opacity-50 flex items-center justify-center">
-            <div className="bg-white p-8 rounded shadow-md w-96">
-              <h3 className="text-lg font-medium">Edit Trade</h3>
-              <form>
-                <div className="mt-4">
-                  <label className="block text-sm">Date</label>
-                  <input
-                    type="text"
-                    name="date"
-                    value={editTrade.date}
-                    onChange={handleInputChange}
-                    className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded"
-                    disabled={isSubmitting}
-                  />
-                </div>
-                <div className="mt-4">
-                  <label className="block text-sm">Trade Code</label>
-                  <input
-                    type="text"
-                    name="trade_code"
-                    value={editTrade.trade_code}
-                    onChange={handleInputChange}
-                    className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded"
-                    disabled={isSubmitting}
-                  />
-                </div>
-                <div className="mt-4">
-                  <label className="block text-sm">High</label>
-                  <input
-                    type="number"
-                    name="high"
-                    value={editTrade.high}
-                    onChange={handleInputChange}
-                    className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded"
-                    step="0.01"
-                    disabled={isSubmitting}
-                  />
-                </div>
-                <div className="mt-4">
-                  <label className="block text-sm">Low</label>
-                  <input
-                    type="number"
-                    name="low"
-                    value={editTrade.low}
-                    onChange={handleInputChange}
-                    className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded"
-                    step="0.01"
-                    disabled={isSubmitting}
-                  />
-                </div>
-                <div className="mt-4">
-                  <label className="block text-sm">Open</label>
-                  <input
-                    type="number"
-                    name="open"
-                    value={editTrade.open}
-                    onChange={handleInputChange}
-                    className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded"
-                    step="0.01"
-                    disabled={isSubmitting}
-                  />
-                </div>
-                <div className="mt-4">
-                  <label className="block text-sm">Close</label>
-                  <input
-                    type="number"
-                    name="close"
-                    value={editTrade.close}
-                    onChange={handleInputChange}
-                    className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded"
-                    step="0.01"
-                    disabled={isSubmitting}
-                  />
-                </div>
-                <div className="mt-4">
-                  <label className="block text-sm">Volume</label>
-                  <input
-                    type="text"
-                    name="volume"
-                    value={editTrade.volume}
-                    onChange={handleInputChange}
-                    className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded"
-                    disabled={isSubmitting}
-                  />
-                </div>
-                <div className="mt-6 flex justify-end">
-                  <button
-                    type="button"
-                    onClick={handleUpdateTrade}
-                    className="bg-blue-500 text-white rounded px-4 py-2 disabled:opacity-50 disabled:cursor-not-allowed"
-                    disabled={isSubmitting}
-                  >
-                    {isSubmitting ? <LoadingSpinner /> : 'Update Trade'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditTrade(null);
-                      setIsEditingTrade(false);
-                    }}
-                    className="ml-2 bg-gray-300 text-gray-700 rounded px-4 py-2 disabled:opacity-50 disabled:cursor-not-allowed"
-                    disabled={isSubmitting}
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </form>
-            </div>
+          <div className="rounded-xl border border-slate-200 bg-white p-4">
+            <p className="text-xs font-medium text-slate-500">Session change</p>
+            <p
+              className={`mt-1 text-xl font-semibold tracking-tight tabular-nums ${
+                !metrics || metrics.delta === 0
+                  ? 'text-slate-900'
+                  : metrics.delta > 0
+                  ? 'text-emerald-700'
+                  : 'text-rose-600'
+              }`}
+            >
+              {metrics
+                ? `${metrics.delta >= 0 ? '+' : ''}${formatPrice(metrics.delta)}`
+                : '—'}
+            </p>
+            <p
+              className={`mt-0.5 text-xs tabular-nums ${
+                !metrics || metrics.delta === 0
+                  ? 'text-slate-400'
+                  : metrics.delta > 0
+                  ? 'text-emerald-700/80'
+                  : 'text-rose-600/80'
+              }`}
+            >
+              {metrics
+                ? `${metrics.deltaPct >= 0 ? '+' : ''}${metrics.deltaPct.toFixed(2)}%`
+                : '0.00%'}
+            </p>
           </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white p-4">
+            <p className="text-xs font-medium text-slate-500">Range high</p>
+            <p className="mt-1 text-xl font-semibold tracking-tight text-slate-900 tabular-nums">
+              {metrics ? formatPrice(metrics.rangeHigh) : '—'}
+            </p>
+            <p className="mt-0.5 text-xs text-slate-400">
+              {TIME_RANGES.find((r) => r.id === timeRange)?.label} peak
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white p-4">
+            <p className="text-xs font-medium text-slate-500">Range low</p>
+            <p className="mt-1 text-xl font-semibold tracking-tight text-slate-900 tabular-nums">
+              {metrics ? formatPrice(metrics.rangeLow) : '—'}
+            </p>
+            <p className="mt-0.5 text-xs text-slate-400">
+              {TIME_RANGES.find((r) => r.id === timeRange)?.label} floor
+            </p>
+          </div>
+
+          <div className="col-span-2 rounded-xl border border-slate-200 bg-white p-4 sm:col-span-1">
+            <p className="text-xs font-medium text-slate-500">Latest volume</p>
+            <p className="mt-1 text-xl font-semibold tracking-tight text-slate-900 tabular-nums">
+              {metrics ? formatVolume(metrics.latestVolume) : '—'}
+            </p>
+            <p className="mt-0.5 text-xs text-slate-400">Shares traded</p>
+          </div>
+        </Motion.section>
+
+        <Motion.div
+          initial={{ opacity: 0, y: 8 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.26, delay: 0.04, ease: [0.16, 1, 0.3, 1] }}
+        >
+          <TradeCharts
+            data={filteredChartData}
+            isLoading={isSeriesLoading}
+            selectedTrade={selectedTrade}
+          />
+        </Motion.div>
+
+        <Motion.div
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.28, delay: 0.08, ease: [0.16, 1, 0.3, 1] }}
+        >
+          <TradeTable
+            trades={tableTrades}
+            totalCount={totalCount}
+            isLoading={isTableLoading}
+            isLoadingMore={isLoadingMore}
+            isSubmitting={isSubmitting}
+            hasMore={Boolean(nextPageUrl)}
+            scope={tableScope}
+            selectedTrade={selectedTrade}
+            onScopeChange={setTableScope}
+            onLoadMore={handleLoadMore}
+            onEdit={handleOpenEdit}
+            onDelete={handleDeleteTrade}
+          />
+        </Motion.div>
+      </main>
+
+      <TradeModal
+        isOpen={modalState.isOpen}
+        mode={modalState.mode}
+        initialTrade={modalState.trade}
+        defaultTradeCode={selectedTrade}
+        isSubmitting={isSubmitting}
+        onClose={handleCloseModal}
+        onSubmit={handleSaveTrade}
+      />
+
+      <AnimatePresence>
+        {toast && (
+          <Motion.div
+            initial={{ opacity: 0, y: 16 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 10 }}
+            transition={{ duration: 0.18 }}
+            className={`fixed bottom-5 right-5 z-50 rounded-lg border px-4 py-2.5 text-sm font-medium shadow-lg ${
+              toast.tone === 'error'
+                ? 'border-rose-200 bg-rose-50 text-rose-800'
+                : 'border-slate-800 bg-slate-900 text-white'
+            }`}
+          >
+            {toast.message}
+          </Motion.div>
         )}
-      </div>
+      </AnimatePresence>
     </div>
   );
 }

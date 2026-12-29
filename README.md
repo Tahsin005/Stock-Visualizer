@@ -35,7 +35,3 @@
 * Improving React performance with optimized rendering
 * Implementing CRUD functionalities efficiently
 * Deploying full-stack applications
-
-
-#### Live Link: https://stock-visualizer-ten.vercel.app/
-#### Backend Repository: https://github.com/Tahsin005/Stock-Visualizer-API
